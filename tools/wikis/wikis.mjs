@@ -153,8 +153,66 @@ function log(message) {
   console.log(`${new Date().toISOString()} ${message}`)
 }
 
+/// The build lock a project's own wiki build takes: `wiki-build.lock` in the git folder its worktrees share, or null
+/// outside a repository. VitePress empties `.vitepress/.temp` as a build starts, so two builds of one tree break each other.
+export function buildLock(folder) {
+  try {
+    const common = execFileSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], { cwd: folder, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim()
+    return common ? path.join(common, 'wiki-build.lock') : null
+  } catch {
+    return null
+  }
+}
+
+/// Takes the lock once, and says whether it is ours now. The lock holds the pid of its holder, and a lock whose process
+/// is gone holds nothing, the way a project's own build reads it.
+export function takeLock(lock, pid = process.pid) {
+  if (fs.existsSync(lock)) {
+    const holder = Number(fs.readFileSync(lock, 'utf8').trim())
+    if (!Number.isInteger(holder) || holder <= 0) return false
+    try {
+      process.kill(holder, 0)
+      return false
+    } catch (error) {
+      if (error.code === 'EPERM') return false
+    }
+    fs.rmSync(lock, { force: true })
+  }
+  try {
+    fs.writeFileSync(lock, `${pid}\n`, { flag: 'wx' })
+    return true
+  } catch (error) {
+    if (error.code === 'EEXIST') return false
+    throw error
+  }
+}
+
+/// Waits for the lock, polling, and resolves with a release, or with null when it never came free.
+export async function acquire(lock, { poll = 500, wait = 10 * 60_000 } = {}) {
+  const deadline = Date.now() + wait
+  while (!takeLock(lock)) {
+    if (Date.now() > deadline) return null
+    await new Promise((done) => setTimeout(done, poll))
+  }
+  return () => fs.rmSync(lock, { force: true })
+}
+
 /// Builds a wiki beside the one being served, then swaps it in, so a reader never sees half a build.
-function build(wiki, out) {
+async function build(wiki, out) {
+  const lock = buildLock(wiki.folder)
+  const release = lock ? await acquire(lock) : () => {}
+  if (!release) {
+    log(`${wiki.name}: the build lock ${lock} never came free`)
+    return false
+  }
+  try {
+    return await buildUnlocked(wiki, out)
+  } finally {
+    release()
+  }
+}
+
+function buildUnlocked(wiki, out) {
   return new Promise((resolve) => {
     const vitepress = path.join(wiki.folder, 'node_modules', '.bin', 'vitepress')
     if (!fs.existsSync(vitepress)) {
@@ -245,8 +303,8 @@ async function serve(args) {
   const watchers = new Map()
   const queue = new Map()
   // One build per wiki at a time, and a change during a build builds once more after it.
-  // A build fails when the project builds its own wiki at the same moment, in the same temp folder:
-  // a failed build tries again a little later, a few times.
+  // A build takes the project's build lock, so it never runs beside the project's own build in the same temp folder.
+  // A failed build tries again a little later, a few times.
   const rebuild = (wiki, tries = 0) => {
     const state = queue.get(wiki.name) ?? { running: false, again: false, retry: null }
     queue.set(wiki.name, state)

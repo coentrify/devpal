@@ -4,7 +4,8 @@ import http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
-import { chosenNames, findWikis, handler, homeAddress, hostName, projectsFolder, resolveFile, wikiFor } from './wikis.mjs'
+import { execFileSync } from 'node:child_process'
+import { acquire, buildLock, chosenNames, findWikis, handler, homeAddress, hostName, projectsFolder, resolveFile, takeLock, wikiFor } from './wikis.mjs'
 
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), 'devpal-wikis-'))
 
@@ -109,4 +110,23 @@ test('the machine config can give a wiki its own name', () => {
   write(config, JSON.stringify({ wikis: { 'johnny-cyberquest': 'cyberquest' } }))
   assert.deepEqual(findWikis(root, chosenNames(config)).map((w) => w.name), ['cyberquest'])
   assert.deepEqual(chosenNames(path.join(root, 'none.json')), {})
+})
+
+test("the build lock is the one a project's own build takes, in the shared git folder", () => {
+  const folder = fs.mkdtempSync(path.join(os.tmpdir(), 'wikis-lock-'))
+  execFileSync('git', ['init', '-q'], { cwd: folder })
+  assert.equal(buildLock(folder), path.join(fs.realpathSync(folder), '.git', 'wiki-build.lock'))
+  assert.equal(buildLock(os.tmpdir()), null)
+})
+
+test('a lock a live process holds is not taken, and a stale one is', async () => {
+  const lock = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wikis-lock-')), 'wiki-build.lock')
+  fs.writeFileSync(lock, `${process.ppid}\n`)
+  assert.equal(takeLock(lock), false)
+  assert.equal(await acquire(lock, { poll: 10, wait: 50 }), null)
+  fs.writeFileSync(lock, '999999999\n')
+  const release = await acquire(lock, { poll: 10, wait: 50 })
+  assert.equal(fs.readFileSync(lock, 'utf8').trim(), String(process.pid))
+  release()
+  assert.equal(fs.existsSync(lock), false)
 })
