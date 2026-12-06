@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Serves every project's wiki on the home network, each on a name of its own:
 // the addix wiki on addix.local. A project has a wiki when it has a .vitepress folder, in docs or at its root.
+// A project that serves its own wiki, on a port the machine's config names, is passed on to that port and never built.
 //
 //   node tools/wikis/wikis.mjs serve [--port 80] [--projects ~/dev]
 //   node tools/wikis/wikis.mjs install    starts it with the Mac, and keeps it running
@@ -36,6 +37,15 @@ export function chosenNames(config = path.join(devpal, 'config.json')) {
   }
 }
 
+/// The ports of the projects that serve their own wiki, by project folder: {"addix": 5273}.
+export function ownPorts(config = path.join(devpal, 'config.json')) {
+  try {
+    return JSON.parse(fs.readFileSync(config, 'utf8')).wikiPorts ?? {}
+  } catch {
+    return {}
+  }
+}
+
 /// The name a project's wiki is served on: its folder name, lowercase, in letters, digits and dashes.
 export function hostName(project) {
   return project.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
@@ -48,8 +58,9 @@ export function wikiSource(folder) {
   return null
 }
 
-/// The projects with a wiki, by name: the name the config gives it, else its folder name.
-export function findWikis(root, chosen = {}) {
+/// The projects with a wiki, by name: the name the config gives it, else its folder name. A wiki has the port
+/// of its project's own server, or null when the machine builds it.
+export function findWikis(root, chosen = {}, ports = {}) {
   let entries = []
   try {
     entries = fs.readdirSync(root, { withFileTypes: true })
@@ -58,7 +69,12 @@ export function findWikis(root, chosen = {}) {
   }
   return entries
     .filter((entry) => entry.isDirectory())
-    .map((entry) => ({ name: hostName(chosen[entry.name] ?? entry.name), folder: path.join(root, entry.name), source: wikiSource(path.join(root, entry.name)) }))
+    .map((entry) => ({
+      name: hostName(chosen[entry.name] ?? entry.name),
+      folder: path.join(root, entry.name),
+      source: wikiSource(path.join(root, entry.name)),
+      port: Number.isInteger(ports[entry.name]) && ports[entry.name] > 0 ? ports[entry.name] : null,
+    }))
     .filter((wiki) => wiki.name && wiki.source)
     .sort((a, b) => a.name.localeCompare(b.name))
 }
@@ -117,14 +133,77 @@ export function indexPage(names) {
 <h1>Wikis</h1><ul>${links}</ul>`
 }
 
-/// Answers a request from the built wikis in `out`.
-export function handler(out, names) {
+/// The request headers for a project's own server: its own host, since Vite refuses a request sent to any other name.
+function passedHeaders(headers, port) {
+  return { ...headers, host: `localhost:${port}` }
+}
+
+/// Passes a request on to a project's own server, on this machine at `port`.
+function passOn(request, response, name, port) {
+  const upstream = http.request({ host: 'localhost', port, method: request.method, path: request.url, headers: passedHeaders(request.headers, port) }, (answer) => {
+    response.writeHead(answer.statusCode, answer.headers)
+    answer.pipe(response)
+  })
+  upstream.on('error', () => {
+    if (response.headersSent) return response.destroy()
+    response.writeHead(502, { 'content-type': types['.txt'] })
+    response.end(`${name} serves its own wiki on port ${port}, and nothing answers there now`)
+  })
+  // A reader who leaves halfway ends the request to the project's server too.
+  response.on('close', () => {
+    if (!response.writableFinished) upstream.destroy()
+  })
+  request.pipe(upstream)
+}
+
+/// The head of an HTTP answer, written onto a raw socket.
+function head(answer) {
+  const lines = [`HTTP/${answer.httpVersion} ${answer.statusCode} ${answer.statusMessage}`]
+  for (let at = 0; at < answer.rawHeaders.length; at += 2) lines.push(`${answer.rawHeaders[at]}: ${answer.rawHeaders[at + 1]}`)
+  return `${lines.join('\r\n')}\r\n\r\n`
+}
+
+/// Passes a connection upgrade on to a project's own server, such as the websocket that reloads a page on a change.
+function passOnUpgrade(request, socket, body, port) {
+  const upstream = http.request({ host: 'localhost', port, method: request.method, path: request.url, headers: passedHeaders(request.headers, port) })
+  upstream.on('upgrade', (answer, upstreamSocket, upstreamBody) => {
+    socket.write(head(answer))
+    if (upstreamBody.length) socket.write(upstreamBody)
+    if (body.length) upstreamSocket.write(body)
+    upstreamSocket.on('error', () => socket.destroy())
+    upstreamSocket.on('close', () => socket.destroy())
+    socket.on('close', () => upstreamSocket.destroy())
+    upstreamSocket.pipe(socket).pipe(upstreamSocket)
+  })
+  upstream.on('response', (answer) => {
+    socket.write(head(answer))
+    answer.pipe(socket)
+  })
+  upstream.on('error', () => socket.destroy())
+  socket.on('error', () => upstream.destroy())
+  upstream.end()
+}
+
+/// Answers a connection upgrade for a wiki its project serves itself, and closes any other.
+export function upgradeHandler(names, portOf) {
+  return (request, socket, body) => {
+    const name = wikiFor(request.headers.host, names())
+    const port = name && portOf(name)
+    if (!port) return socket.destroy()
+    passOnUpgrade(request, socket, body, port)
+  }
+}
+
+/// Answers a request from the built wikis in `out`, or from a project's own server where `portOf` names its port.
+export function handler(out, names, portOf = () => null) {
   return (request, response) => {
     const name = wikiFor(request.headers.host, names())
     if (!name) {
       response.writeHead(200, { 'content-type': types['.html'] })
       return response.end(indexPage(names()))
     }
+    const port = portOf(name)
+    if (port) return passOn(request, response, name, port)
     const dir = path.join(out, name)
     const file = resolveFile(dir, request.url ?? '/')
     const missing = path.join(dir, '404.html')
@@ -298,8 +377,9 @@ async function serve(args) {
   const out = option(args, '--out', path.join(devpal, 'wikis'))
   fs.mkdirSync(out, { recursive: true })
 
-  let wikis = findWikis(root, chosenNames())
+  let wikis = findWikis(root, chosenNames(), ownPorts())
   const names = () => wikis.map((w) => w.name)
+  const portOf = (name) => wikis.find((w) => w.name === name)?.port ?? null
   const watchers = new Map()
   const queue = new Map()
   // One build per wiki at a time, and a change during a build builds once more after it.
@@ -322,29 +402,36 @@ async function serve(args) {
       }
     })
   }
+  // A wiki its project serves itself is neither watched nor built.
   const follow = () => {
-    wikis = findWikis(root, chosenNames())
-    for (const wiki of wikis) {
+    wikis = findWikis(root, chosenNames(), ownPorts())
+    const built = wikis.filter((w) => !w.port)
+    for (const wiki of built) {
       if (watchers.has(wiki.name)) continue
       watchers.set(wiki.name, watch(wiki, () => rebuild(wiki)))
       rebuild(wiki)
     }
     for (const [name, watcher] of watchers) {
-      if (names().includes(name)) continue
+      if (built.some((w) => w.name === name)) continue
       watcher.close()
       watchers.delete(name)
+      clearTimeout(queue.get(name)?.retry)
     }
   }
   follow()
   // A project cloned later, or one that gets a wiki, is picked up within a minute.
   setInterval(follow, 60_000)
 
-  const server = http.createServer(handler(out, names))
+  const server = http.createServer(handler(out, names, portOf))
+  server.on('upgrade', upgradeHandler(names, portOf))
   server.on('error', (error) => {
     log(`cannot serve on port ${port}: ${error.message}`)
     process.exit(1)
   })
-  server.listen(port, () => log(`serving ${names().join(', ') || 'no wikis'} from ${root} on port ${port}`))
+  server.listen(port, () => {
+    const passed = wikis.filter((w) => w.port).map((w) => `${w.name} from port ${w.port}`)
+    log(`serving ${names().join(', ') || 'no wikis'} from ${root} on port ${port}${passed.length ? `, passing on ${passed.join(', ')}` : ''}`)
+  })
   const unpublish = publish(names, port)
   for (const signal of ['SIGINT', 'SIGTERM']) {
     process.on(signal, () => {

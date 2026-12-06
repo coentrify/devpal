@@ -5,7 +5,8 @@ import os from 'node:os'
 import path from 'node:path'
 import { test } from 'node:test'
 import { execFileSync } from 'node:child_process'
-import { acquire, buildLock, chosenNames, findWikis, handler, homeAddress, hostName, projectsFolder, resolveFile, takeLock, wikiFor } from './wikis.mjs'
+import net from 'node:net'
+import { acquire, buildLock, chosenNames, findWikis, handler, homeAddress, hostName, ownPorts, projectsFolder, resolveFile, takeLock, upgradeHandler, wikiFor } from './wikis.mjs'
 
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), 'devpal-wikis-'))
 
@@ -129,4 +130,90 @@ test('a lock a live process holds is not taken, and a stale one is', async () =>
   assert.equal(fs.readFileSync(lock, 'utf8').trim(), String(process.pid))
   release()
   assert.equal(fs.existsSync(lock), false)
+})
+
+test('the machine config can name the port of a project that serves its own wiki', () => {
+  const root = scratch()
+  for (const project of ['addix', 'devpal', 'numb']) fs.mkdirSync(path.join(root, project, 'docs', '.vitepress'), { recursive: true })
+  const config = path.join(root, 'config.json')
+  write(config, JSON.stringify({ wikiPorts: { addix: 5273, numb: 'soon' } }))
+  assert.deepEqual(ownPorts(config), { addix: 5273, numb: 'soon' })
+  assert.deepEqual(ownPorts(path.join(root, 'none.json')), {})
+  assert.deepEqual(findWikis(root, {}, ownPorts(config)).map((w) => [w.name, w.port]), [['addix', 5273], ['devpal', null], ['numb', null]])
+})
+
+/// Listens on a free port, and closes when the test ends.
+async function listening(t, server) {
+  await new Promise((resolve) => server.listen(0, 'localhost', resolve))
+  t.after(() => server.close())
+  return server.address().port
+}
+
+/// A port nothing listens on.
+async function closedPort() {
+  const server = net.createServer()
+  await new Promise((resolve) => server.listen(0, 'localhost', resolve))
+  const { port } = server.address()
+  await new Promise((resolve) => server.close(resolve))
+  return port
+}
+
+function get(port, host, url = '/') {
+  return new Promise((resolve, reject) => {
+    http.get({ port, path: url, headers: { host } }, (response) => {
+      let body = ''
+      response.on('data', (chunk) => (body += chunk))
+      response.on('end', () => resolve({ status: response.statusCode, body, own: response.headers['x-own'] }))
+    }).on('error', reject)
+  })
+}
+
+test("a wiki its project serves itself is passed on to the project's server, under the host that server knows", async (t) => {
+  const own = await listening(t, http.createServer((request, response) => {
+    response.writeHead(201, { 'x-own': 'yes' })
+    response.end(`${request.headers.host} ${request.url}`)
+  }))
+  const out = scratch()
+  write(path.join(out, 'devpal', 'index.html'), 'devpal home')
+  const port = await listening(t, http.createServer(handler(out, () => ['addix', 'devpal'], (name) => (name === 'addix' ? own : null))))
+  assert.deepEqual(await get(port, 'addix.local', '/design/laws?x=1'), { status: 201, body: `localhost:${own} /design/laws?x=1`, own: 'yes' })
+  assert.equal((await get(port, 'devpal.local')).body, 'devpal home')
+})
+
+test("a wiki whose project's server is down says so", async (t) => {
+  const down = await closedPort()
+  const port = await listening(t, http.createServer(handler(scratch(), () => ['addix'], () => down)))
+  const answer = await get(port, 'addix.local')
+  assert.equal(answer.status, 502)
+  assert.equal(answer.body, `addix serves its own wiki on port ${down}, and nothing answers there now`)
+})
+
+test('a websocket to a wiki its project serves itself is passed on, and any other is closed', async (t) => {
+  const own = http.createServer()
+  own.on('upgrade', (request, socket) => {
+    socket.write(`HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nX-Host: ${request.headers.host}\r\n\r\n`)
+    socket.on('data', (chunk) => socket.write(`echo ${chunk}`))
+    socket.on('end', () => socket.end())
+  })
+  const ownPort = await listening(t, own)
+  const front = http.createServer()
+  front.on('upgrade', upgradeHandler(() => ['addix', 'devpal'], (name) => (name === 'addix' ? ownPort : null)))
+  const port = await listening(t, front)
+  const upgrade = (host) =>
+    new Promise((resolve, reject) => {
+      let text = ''
+      const socket = net.connect(port, 'localhost', () => socket.write(`GET /?token=t HTTP/1.1\r\nHost: ${host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n`))
+      socket.on('data', (chunk) => {
+        text += chunk
+        if (text.endsWith('\r\n\r\n')) socket.write('ping')
+        if (text.includes('echo ping')) socket.end()
+      })
+      socket.on('close', () => resolve(text))
+      socket.on('error', reject)
+    })
+  const passed = await upgrade('addix.local')
+  assert.match(passed, /^HTTP\/1\.1 101 /)
+  assert.match(passed, new RegExp(`X-Host: localhost:${ownPort}\r\n`))
+  assert.match(passed, /echo ping$/)
+  assert.equal(await upgrade('devpal.local'), '')
 })

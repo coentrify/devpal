@@ -87,8 +87,10 @@ How devpal is built: the decisions so far.
 
 ## Wikis
 
-- `npm run start:wikis` builds every project's VitePress wiki and serves them on port 80, picking the wiki by the name a request was sent to.
+- `npm run start:wikis` builds every project's VitePress wiki, apart from one its project serves itself, and serves them on port 80, picking the wiki by the name a request was sent to.
 - Each name is published over Bonjour with `dns-sd`, which ships with macOS, and again when the address changes.
 - A wiki rebuilds a moment after its pages change, beside the one being served, and is swapped in when the build succeeds.
 - `wikis` in `~/.devpal/config.json` renames a project's wiki by its folder name.
+- `wikiPorts` in `~/.devpal/config.json` names, by folder name, the port of a project that serves its own wiki, such as `{"addix": 5273}`.
+- A request for such a wiki, and a websocket upgrade for its live reloads, is passed on to `localhost` at that port, with the host header set to `localhost:<port>`, since Vite refuses an unknown host.
 - `npm run install:wikis` makes it a launch agent that starts with the Mac, and `npm run uninstall:wikis` removes it.

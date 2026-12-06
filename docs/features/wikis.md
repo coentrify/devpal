@@ -17,6 +17,13 @@ The machine serves every project's wiki on the home network, each on a name of i
 - A wiki that fails to build keeps showing its last good pages, and tries again a little later.
 - A build waits while the project builds its own wiki, by the build lock in the project's git folder, so the two never break each other.
 
+## Own Servers
+
+- A project can serve its own wiki, on a port the machine's config names, such as 5273 for `addix`.
+- The wiki's name then passes every request on to that port, live reloads included.
+- The machine builds and watches nothing for a wiki its project serves.
+- While nothing answers on the port, the wiki's name says the project's server is down.
+
 ## Always On
 
 - One command starts the wikis with the Mac and keeps them running, and another stops that.
